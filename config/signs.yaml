@@ -1,0 +1,28 @@
+# The 20 signs SignBeat v1 recognizes. All come from PopSign v1.0 (CC BY 4.0).
+# Chosen for how often the word appears in song lyrics (judgment, not yet measured),
+# varied hand shapes and motion, and two deliberately similar pairs as a hard test.
+dataset: popsign_v1_0
+signs:
+  - go
+  - now
+  - time
+  - night
+  - home
+  - like
+  - think
+  - wait
+  - stay
+  - fall
+  - high
+  - happy
+  - dance
+  - kiss
+  - girl
+  - mom
+  - see    # pair A: similar to "look" (both start near the eyes)
+  - look   # pair A
+  - sad    # pair B: similar to "cry" (both move down in front of the face)
+  - cry    # pair B
+hard_pairs:
+  - [see, look]
+  - [sad, cry]
