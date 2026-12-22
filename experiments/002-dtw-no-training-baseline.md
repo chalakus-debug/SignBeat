@@ -84,6 +84,6 @@ and COLD), and the closest pair was SHOULDER2 and OLD (3.78). Three of the 7 err
 effect has not been separated. Left-handed signers would appear mirrored (handedness was not saved). 17 to 19 clips
 per sign.
 
-## Developer's one-sentence takeaway
+## Developer's takeaway (verbatim)
 
-(pending)
+> "This gives me more confidence than before. But then I realized the scope of ASL signs, and even if these signs did not get mixed up and resulted in a high accuracy doesn't mean the rest will. I need to stress test this model before I begin training it."
