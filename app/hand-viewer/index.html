@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hand viewer</title>
+<title>SignBeat prototype</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0b0d10; color: #f4f5f7; font: 16px/1.4 system-ui, sans-serif; overflow: hidden; }
   canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: contain; }
@@ -26,49 +26,278 @@
 <div id="bar">
   <button id="full">Full screen (F)</button>
   <button id="look">Points only (V)</button>
+  <button id="teach">Teach signs (T)</button>
+  <button id="reset">Clear ticks (X)</button>
   <button id="rec">Record (R)</button>
 </div>
 <script type="module">
 // Everything runs in this browser tab. Video is never uploaded; recordings go to your Downloads folder.
+// Ticks are real matches: live hand movement is compared (DTW) with samples you recorded with "Teach signs".
 const VERSION = "1.5.0";
 const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
 const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
-const COLORS = ["#4cc9f0", "#ffb703"];          // one color per hand
-const COUNTDOWN = 3;                            // seconds before recording starts
+const SIGNS = ["SHOULDER", "COLD", "DOWN"];
+const SAMPLES = 3;            // recordings per sign
+const CAPTURE_MS = 2200;      // time to perform the sign while teaching
+const HZ = 15;                // same frame rate as Experiment 2
+const COLORS = ["#4cc9f0", "#ffb703"], GREEN = "#3ddc84", INK = "#f4f5f7", DIM = "rgba(244,245,247,.62)";
+const MONO = "'Cascadia Mono', Consolas, 'SF Mono', Menlo, monospace", SANS = "'Segoe UI', system-ui, sans-serif";
 
 const $ = id => document.getElementById(id);
 const canvas = $("view"), ctx = canvas.getContext("2d");
 const video = Object.assign(document.createElement("video"), { muted: true, playsInline: true });
-let pointsOnly = false, recorder = null, counting = false, lastTime = -1, hands = [];
-
 const say = text => { $("msg").textContent = text; };
+const wait = ms => new Promise(r => setTimeout(r, ms));
 
-function draw(connections) {
-  const { width: w, height: h } = canvas;
-  ctx.save();
-  ctx.translate(w, 0); ctx.scale(-1, 1);        // mirror, like looking at yourself
-  if (pointsOnly) { ctx.fillStyle = "#0b0d10"; ctx.fillRect(0, 0, w, h); }
-  else ctx.drawImage(video, 0, 0, w, h);
-  const size = h / 180;
-  ctx.lineCap = "round";
-  hands.forEach((points, i) => {
-    ctx.strokeStyle = COLORS[i % 2]; ctx.lineWidth = size;
-    ctx.beginPath();
-    for (const { start, end } of connections) {
-      ctx.moveTo(points[start].x * w, points[start].y * h);
-      ctx.lineTo(points[end].x * w, points[end].y * h);
+/* ---------- Matcher: same steps as experiments/e002_dtw_baseline.py ---------- */
+const at = (p, i) => [p[2 * i], p[2 * i + 1]];
+const speedOf = f => f.slice(1).map((b, i) => Math.hypot(b[0] - f[i][0], b[1] - f[i][1], b[16] - f[i][16], b[17] - f[i][17]));
+
+// frames: [{t, p: 42 numbers or null, two: 0|1}] -> 15 Hz features, centred and scaled once per clip
+function features(frames) {
+  const ok = frames.filter(f => f.p);
+  if (ok.length < 4 || ok.length < 0.7 * frames.length) return null;
+  let cx = 0, cy = 0; const palms = [];
+  for (const { p } of ok) {
+    const [wx, wy] = at(p, 0), [mx, my] = at(p, 9);
+    cx += wx / ok.length; cy += wy / ok.length; palms.push(Math.hypot(mx - wx, my - wy));
+  }
+  const palm = palms.sort((a, b) => a - b)[palms.length >> 1] || 1;
+  const t0 = ok[0].t, t1 = ok.at(-1).t, n = Math.max(2, Math.round((t1 - t0) / 1000 * HZ) + 1), out = [];
+  for (let k = 0, j = 0; k < n; k++) {
+    const t = t0 + (t1 - t0) * k / (n - 1);
+    while (j < ok.length - 2 && ok[j + 1].t < t) j++;
+    const a = ok[j], b = ok[j + 1], m = Math.min(1, Math.max(0, (t - a.t) / (b.t - a.t || 1)));
+    const row = a.p.map((v, i) => (v + (b.p[i] - v) * m - (i % 2 ? cy : cx)) / palm);
+    row.push(a.two + (b.two - a.two) * m);
+    out.push(row);
+  }
+  return out;
+}
+
+function dtw(a, b) {
+  let prev = new Float64Array(b.length + 1).fill(Infinity); prev[0] = 0;
+  for (const x of a) {
+    const cur = new Float64Array(b.length + 1).fill(Infinity);
+    for (let j = 1; j <= b.length; j++) {
+      const y = b[j - 1]; let d = 0;
+      for (let k = 0; k < x.length; k++) d += (x[k] - y[k]) ** 2;
+      cur[j] = Math.sqrt(d) + Math.min(prev[j], cur[j - 1], prev[j - 1]);
     }
+    prev = cur;
+  }
+  return prev[b.length] / (a.length + b.length);
+}
+
+// Keep only the part of a taught sample where the hand is moving.
+function trim(f) {
+  const v = speedOf(f), typical = [...v].sort((a, b) => a - b)[Math.floor(v.length * 0.7)], on = v.map(s => s > 0.35 * typical);
+  return f.slice(Math.max(0, on.indexOf(true) - 1), on.lastIndexOf(true) + 3);
+}
+const recentre = f => {
+  const x = f.reduce((s, r) => s + r[0], 0) / f.length, y = f.reduce((s, r) => s + r[1], 0) / f.length;
+  return f.map(r => r.map((v, i) => i === 42 ? v : v - (i % 2 ? y : x)));
+};
+// Size of the area the hand covers, ignoring jitter: a held pose must not count as a moving sign.
+const spread = f => {
+  const range = k => { const v = f.map(r => r[k]).sort((a, b) => a - b), c = Math.floor(v.length * .1); return v[v.length - 1 - c] - v[c]; };
+  return Math.hypot(range(0), range(1));
+};
+
+let taught = SIGNS.map(() => []), limits = null;
+try {
+  const saved = JSON.parse(localStorage.getItem("signbeat-samples"));
+  if (saved?.length === SIGNS.length) taught = saved;
+} catch {}
+
+// Accept distance per sign: a bit looser than your own samples vary, but well short of the nearest other sign.
+function setLimits() {
+  limits = null;
+  if (!taught.every(s => s.length === SAMPLES)) return;
+  limits = taught.map((own, i) => {
+    let within = 0, between = Infinity;
+    own.forEach((a, k) => own.slice(k + 1).forEach(b => { within = Math.max(within, dtw(a, b)); }));
+    taught.forEach((other, j) => j !== i && own.forEach(a => other.forEach(b => { between = Math.min(between, dtw(a, b)); })));
+    return Math.min(Math.max(1.6 * within, 0.4 * between), 0.75 * between);
+  });
+}
+setLimits();
+
+/* ---------- Live state ---------- */
+let pointsOnly = false, recorder = null, busy = false, ready = false, capture = null;
+let hands = [], trails = [[], []], buffer = [], fps = 0, infer = 0, lastFrame = 0, lastEval = 0;
+let scores = SIGNS.map(() => null), streak = { i: -1, n: 0 }, done = SIGNS.map(() => 0), flash = null, coolUntil = 0;
+
+function track(result, now) {
+  const w = canvas.width, h = canvas.height;
+  hands = result.landmarks;
+  const label = i => result.handednesses?.[i]?.[0]?.categoryName;
+  const main = hands.length < 2 ? 0 : Math.max(0, hands.findIndex((_, i) => label(i) === "Right"));
+  const p = hands.length ? hands[main].flatMap(q => [q.x * w, q.y * h]) : null;
+  const entry = { t: now, p, two: hands.length > 1 ? 1 : 0 };
+  buffer.push(entry); capture?.push(entry);
+  while (buffer.length && now - buffer[0].t > 5000) buffer.shift();
+  trails = [0, 1].map(i => hands[i] ? [...trails[i], hands[i][8]].slice(-16) : []);
+}
+
+function evaluate(now) {
+  if (!limits || busy || now < coolUntil || now - lastEval < 90) return;
+  lastEval = now;
+  const cache = new Map();
+  const live = ms => {
+    const key = Math.round(ms / 60);
+    if (!cache.has(key)) {
+      const from = now - key * 60;
+      cache.set(key, buffer[0].t > from ? null : features(buffer.filter(f => f.t >= from)));
+    }
+    return cache.get(key);
+  };
+  const best = taught.map(own => {
+    let d = Infinity;
+    for (const sample of own) for (const stretch of [0.8, 1, 1.25]) {
+      const f = live((sample.length - 1) / HZ * 1000 * stretch);
+      if (f && spread(f) > 0.5 * spread(sample)) d = Math.min(d, dtw(f, sample));
+    }
+    return d;
+  });
+  scores = best.map((d, i) => d === Infinity ? null : { d, closeness: Math.min(1, limits[i] / d) });
+  const i = best.indexOf(Math.min(...best));
+  const hit = best[i] < limits[i] && best.every((d, j) => j === i || d > 1.15 * best[i]);
+  streak = hit ? { i, n: streak.i === i ? streak.n + 1 : 1 } : { i: -1, n: 0 };
+  if (streak.n < 2) return;
+  if (!done[i]) { done[i] = now; }
+  flash = { i, t: now, at: hands[0]?.[9] };
+  streak = { i: -1, n: 0 }; coolUntil = now + 900;
+}
+
+/* ---------- Drawing (all on the canvas, so it is in the recording) ---------- */
+function text(str, x, y, size, color = INK, { font = MONO, weight = 400, align = "left", spacing = 0 } = {}) {
+  ctx.font = `${weight} ${size}px ${font}`; ctx.fillStyle = color; ctx.textAlign = align;
+  if ("letterSpacing" in ctx) ctx.letterSpacing = `${spacing}px`;
+  ctx.fillText(str, x, y);
+}
+
+function drawHands(w, h, u, connections) {
+  const X = q => (1 - q.x) * w, Y = q => q.y * h;
+  hands.forEach((pts, i) => {
+    const color = COLORS[i % 2];
+    ctx.lineCap = "round"; ctx.strokeStyle = color;
+    trails[i]?.forEach((q, k, all) => {
+      if (!k) return;
+      ctx.globalAlpha = k / all.length * .7; ctx.lineWidth = u * 9 * k / all.length;
+      ctx.beginPath(); ctx.moveTo(X(all[k - 1]), Y(all[k - 1])); ctx.lineTo(X(q), Y(q)); ctx.stroke();
+    });
+    ctx.globalAlpha = 1; ctx.lineWidth = 4 * u; ctx.beginPath();
+    for (const { start, end } of connections) { ctx.moveTo(X(pts[start]), Y(pts[start])); ctx.lineTo(X(pts[end]), Y(pts[end])); }
     ctx.stroke();
     ctx.fillStyle = "#fff";
-    for (const p of points) { ctx.beginPath(); ctx.arc(p.x * w, p.y * h, size * 1.3, 0, 7); ctx.fill(); }
+    for (const q of pts) { ctx.beginPath(); ctx.arc(X(q), Y(q), 4.5 * u, 0, 7); ctx.fill(); }
+    // corner brackets around the hand
+    const xs = pts.map(X), ys = pts.map(Y), pad = 24 * u, c = 22 * u;
+    const l = Math.min(...xs) - pad, r = Math.max(...xs) + pad, t = Math.min(...ys) - pad, b = Math.max(...ys) + pad;
+    ctx.lineWidth = 2.5 * u; ctx.beginPath();
+    for (const [px, py, dx, dy] of [[l, t, 1, 1], [r, t, -1, 1], [l, b, 1, -1], [r, b, -1, -1]]) {
+      ctx.moveTo(px + dx * c, py); ctx.lineTo(px, py); ctx.lineTo(px, py + dy * c);
+    }
+    ctx.stroke();
+    const tip = pts[8];
+    text(`HAND ${i + 1}  INDEX ${tip.x.toFixed(2)}, ${tip.y.toFixed(2)}`, l, t - 10 * u, 14 * u, color);
   });
-  ctx.restore();
 }
+
+function drawPanel(w, h, u, now) {
+  const shade = ctx.createLinearGradient(0, 0, 400 * u, 0);
+  shade.addColorStop(0, "rgba(11,13,16,.86)"); shade.addColorStop(.7, "rgba(11,13,16,.6)"); shade.addColorStop(1, "rgba(11,13,16,0)");
+  ctx.fillStyle = shade; ctx.fillRect(0, 0, 400 * u, h);
+  const x = 36 * u;
+  text("SignBeat", x, 66 * u, 40 * u, INK, { font: SANS, weight: 700 });
+  text("PROTOTYPE TESTING", x, 94 * u, 15 * u, COLORS[0], { spacing: 2 * u });
+  SIGNS.forEach((name, i) => {
+    const y = (152 + i * 92) * u, on = done[i], age = on ? (now - on) / 450 : 0, pop = on ? Math.min(1, age) : 0;
+    const box = 34 * u;
+    if (on && age < 1) { ctx.fillStyle = `rgba(61,220,132,${.35 * (1 - age)})`; ctx.fillRect(0, y - 16 * u, 340 * u * pop, 72 * u); }
+    ctx.lineWidth = 2.5 * u; ctx.strokeStyle = on ? GREEN : DIM; ctx.fillStyle = GREEN;
+    ctx.beginPath(); ctx.roundRect(x, y, box, box, 6 * u); on ? ctx.fill() : ctx.stroke();
+    if (on) {                                       // tick draws itself in
+      const a = [x + 8 * u, y + 18 * u], b = [x + 15 * u, y + 25 * u], c = [x + 27 * u, y + 10 * u];
+      const p1 = Math.min(1, pop * 2.5), p2 = Math.max(0, (pop - .4) / .6);
+      ctx.strokeStyle = "#0b0d10"; ctx.lineWidth = 4.5 * u; ctx.lineJoin = "round"; ctx.beginPath(); ctx.moveTo(...a);
+      ctx.lineTo(a[0] + (b[0] - a[0]) * p1, a[1] + (b[1] - a[1]) * p1);
+      if (p2) ctx.lineTo(b[0] + (c[0] - b[0]) * p2, b[1] + (c[1] - b[1]) * p2);
+      ctx.stroke();
+    }
+    text(name, x + 50 * u, y + 25 * u, 25 * u, on ? GREEN : INK, { font: SANS, weight: 600 });
+    const s = scores[i], bx = x + 50 * u, bw = 200 * u;
+    if (!limits) {
+      for (let k = 0; k < SAMPLES; k++) { ctx.fillStyle = k < taught[i].length ? COLORS[1] : "rgba(244,245,247,.22)"; ctx.fillRect(bx + k * 34 * u, y + 38 * u, 28 * u, 5 * u); }
+    } else {
+      ctx.fillStyle = "rgba(244,245,247,.22)"; ctx.fillRect(bx, y + 38 * u, bw, 5 * u);
+      ctx.fillStyle = on ? GREEN : COLORS[0]; ctx.fillRect(bx, y + 38 * u, bw * (on ? 1 : s?.closeness ?? 0), 5 * u);
+      text(`DTW ${s ? s.d.toFixed(2) : "--"} / ${limits[i].toFixed(2)}`, bx, y + 60 * u, 13 * u, DIM);
+    }
+  });
+  const n = done.filter(Boolean).length, y = (152 + SIGNS.length * 92 + 22) * u;
+  if (!limits) text("Not taught yet: press T", x, y, 15 * u, COLORS[1]);
+  else if (n === SIGNS.length) text("ALL SIGNS MATCHED", x, y, 17 * u, GREEN, { spacing: u });
+  else text(`${n}/${SIGNS.length} MATCHED`, x, y, 17 * u, INK, { spacing: u });
+  [`${fps.toFixed(0)} FPS   ${infer.toFixed(0)} MS PER FRAME`, `${hands.length} HANDS   ${hands.length * 21} LANDMARKS`, `DTW, ${SAMPLES} SAMPLES PER SIGN`]
+    .forEach((line, k) => text(line, x, h - (76 - k * 22) * u, 14 * u, DIM));
+}
+
+function drawFlash(w, h, u, now) {
+  if (!flash) return;
+  const a = (now - flash.t) / 1100;
+  if (a >= 1) { flash = null; return; }
+  if (flash.at) {
+    ctx.strokeStyle = GREEN; ctx.globalAlpha = 1 - a; ctx.lineWidth = 6 * u * (1 - a) + 1;
+    ctx.beginPath(); ctx.arc((1 - flash.at.x) * w, flash.at.y * h, (60 + 200 * (1 - (1 - a) ** 3)) * u, 0, 7); ctx.stroke();
+  }
+  ctx.globalAlpha = Math.min(1, 3 * (1 - a));
+  text(SIGNS[flash.i], w - 40 * u, 88 * u, 68 * u, GREEN, { font: SANS, weight: 700, align: "right" });
+  ctx.globalAlpha = 1;
+}
+
+function draw(connections, now) {
+  const w = canvas.width, h = canvas.height, u = h / 720;
+  if (pointsOnly) { ctx.fillStyle = "#0b0d10"; ctx.fillRect(0, 0, w, h); }
+  else { ctx.save(); ctx.translate(w, 0); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, w, h); ctx.restore(); }
+  drawPanel(w, h, u, now); drawHands(w, h, u, connections); drawFlash(w, h, u, now);
+}
+
+/* ---------- Controls ---------- */
+async function countdown(n) {
+  for (; n > 0; n--) { $("count").textContent = n; await wait(700); }
+  $("count").textContent = "";
+}
+
+async function teach(which) {
+  if (busy || !ready || recorder) return;
+  busy = true; clearTicks();
+  which.forEach(i => { taught[i] = []; }); setLimits();
+  for (const i of which) while (taught[i].length < SAMPLES) {
+    say(`Get ready: ${SIGNS[i]} (${taught[i].length + 1} of ${SAMPLES})`);
+    await countdown(3);
+    say(`Sign ${SIGNS[i]} now`);
+    capture = []; await wait(CAPTURE_MS);
+    const seen = capture; capture = null;
+    const first = seen.findIndex(f => f.p), last = seen.findLastIndex(f => f.p);
+    const f = first < 0 ? null : features(seen.slice(first, last + 1));
+    const cut = f && f.length >= 6 ? recentre(trim(f)) : null;
+    if (!cut || cut.length < 4) { say("Didn't see your hand clearly. Trying that one again."); await wait(1600); continue; }
+    taught[i].push(cut);
+  }
+  setLimits();
+  try { localStorage.setItem("signbeat-samples", JSON.stringify(taught)); } catch {}
+  buffer = []; busy = false;
+  say("Done. Now do each sign to tick it off."); setTimeout(() => !busy && say(""), 3500);
+}
+
+function clearTicks() { done = SIGNS.map(() => 0); scores = SIGNS.map(() => null); flash = null; streak = { i: -1, n: 0 }; }
 
 function startRecording() {
   const type = ["video/mp4;codecs=avc1.42E01F", "video/mp4", "video/webm;codecs=vp9", "video/webm"].find(t => MediaRecorder.isTypeSupported(t));
   const chunks = [];
-  recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 8_000_000 });
+  recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 10_000_000 });
   recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
   recorder.onstop = () => {
     const ext = type.includes("mp4") ? "mp4" : "webm";
@@ -86,25 +315,28 @@ function startRecording() {
 
 async function toggleRecord() {
   if (recorder) { if (recorder.state === "recording") recorder.stop(); return; }
-  if (counting || lastTime < 0) return;
-  counting = true; say("");
-  for (let n = COUNTDOWN; n > 0; n--) { $("count").textContent = n; await new Promise(r => setTimeout(r, 1000)); }
-  $("count").textContent = ""; counting = false;
+  if (busy || !ready) return;
+  busy = true; say(""); clearTicks(); await countdown(3); buffer = []; busy = false;
   startRecording();
 }
 
 function toggleLook() { pointsOnly = !pointsOnly; $("look").textContent = pointsOnly ? "Show camera (V)" : "Points only (V)"; }
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+const teachAll = () => teach(SIGNS.map((_, i) => i));
 
-$("rec").onclick = toggleRecord; $("look").onclick = toggleLook; $("full").onclick = toggleFull;
+$("rec").onclick = toggleRecord; $("look").onclick = toggleLook; $("full").onclick = toggleFull; $("teach").onclick = teachAll; $("reset").onclick = clearTicks;
+document.querySelectorAll("button").forEach(b => b.addEventListener("click", () => b.blur()));
 addEventListener("keydown", e => {
   if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-  ({ r: toggleRecord, v: toggleLook, f: toggleFull })[e.key.toLowerCase()]?.();
+  const n = Number(e.key);
+  if (n >= 1 && n <= SIGNS.length) return void teach([n - 1]);
+  ({ r: toggleRecord, v: toggleLook, f: toggleFull, t: teachAll, x: clearTicks })[e.key.toLowerCase()]?.();
 });
 let idle;
 const wake = () => { document.body.classList.remove("idle"); clearTimeout(idle); idle = setTimeout(() => document.body.classList.add("idle"), 2500); };
 addEventListener("pointermove", wake); addEventListener("focusin", wake); wake();
 
+/* ---------- Start ---------- */
 try {
   const { HandLandmarker, FilesetResolver } = await import(`${CDN}/vision_bundle.mjs`);
   const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
@@ -115,12 +347,17 @@ try {
   video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
   await video.play();
   canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-  say("");
+  ready = true; say("");
+  let seen = -1;
   (function loop() {
-    if (video.currentTime !== lastTime) {
-      lastTime = video.currentTime;
-      hands = model.detectForVideo(video, performance.now()).landmarks;
-      draw(HandLandmarker.HAND_CONNECTIONS);
+    if (video.currentTime !== seen) {
+      seen = video.currentTime;
+      const now = performance.now();
+      const result = model.detectForVideo(video, now);
+      infer += (performance.now() - now - infer) * .1;
+      if (lastFrame) fps += (1000 / (now - lastFrame) - fps) * .1;
+      lastFrame = now;
+      track(result, now); evaluate(now); draw(HandLandmarker.HAND_CONNECTIONS, now);
     }
     requestAnimationFrame(loop);
   })();
