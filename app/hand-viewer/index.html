@@ -126,7 +126,7 @@ setLimits();
 /* ---------- Live state ---------- */
 let pointsOnly = false, recorder = null, busy = false, ready = false, capture = null;
 let hands = [], trails = [[], []], buffer = [], fps = 0, infer = 0, lastFrame = 0, lastEval = 0;
-let scores = SIGNS.map(() => null), streak = { i: -1, n: 0 }, done = SIGNS.map(() => 0), flash = null, coolUntil = 0;
+let scores = SIGNS.map(() => null), streak = { i: -1, n: 0 }, done = SIGNS.map(() => 0), matched = SIGNS.map(() => null), flash = null, coolUntil = 0;
 
 function track(result, now) {
   const w = canvas.width, h = canvas.height;
@@ -165,7 +165,7 @@ function evaluate(now) {
   const hit = best[i] < limits[i] && best.every((d, j) => j === i || d > 1.15 * best[i]);
   streak = hit ? { i, n: streak.i === i ? streak.n + 1 : 1 } : { i: -1, n: 0 };
   if (streak.n < 2) return;
-  if (!done[i]) { done[i] = now; }
+  if (!done[i]) { done[i] = now; matched[i] = scores[i]; }
   flash = { i, t: now, at: hands[0]?.[9] };
   streak = { i: -1, n: 0 }; coolUntil = now + 900;
 }
@@ -227,7 +227,7 @@ function drawPanel(w, h, u, now) {
       ctx.stroke();
     }
     text(name, x + 50 * u, y + 25 * u, 25 * u, on ? GREEN : INK, { font: SANS, weight: 600 });
-    const s = scores[i], bx = x + 50 * u, bw = 200 * u;
+    const s = on ? matched[i] : scores[i], bx = x + 50 * u, bw = 200 * u;
     if (!limits) {
       for (let k = 0; k < SAMPLES; k++) { ctx.fillStyle = k < taught[i].length ? COLORS[1] : "rgba(244,245,247,.22)"; ctx.fillRect(bx + k * 34 * u, y + 38 * u, 28 * u, 5 * u); }
     } else {
@@ -240,7 +240,7 @@ function drawPanel(w, h, u, now) {
   if (!limits) text("Not taught yet: press T", x, y, 15 * u, COLORS[1]);
   else if (n === SIGNS.length) text("ALL SIGNS MATCHED", x, y, 17 * u, GREEN, { spacing: u });
   else text(`${n}/${SIGNS.length} MATCHED`, x, y, 17 * u, INK, { spacing: u });
-  [`${fps.toFixed(0)} FPS   ${infer.toFixed(0)} MS PER FRAME`, `${hands.length} HANDS   ${hands.length * 21} LANDMARKS`, `DTW, ${SAMPLES} SAMPLES PER SIGN`]
+  [`${fps.toFixed(0)} FPS   ${infer.toFixed(0)} MS PER FRAME`, `${hands.length} HAND${hands.length === 1 ? "" : "S"}   ${hands.length * 21} LANDMARKS`, `DTW, ${SAMPLES} SAMPLES PER SIGN`]
     .forEach((line, k) => text(line, x, h - (76 - k * 22) * u, 14 * u, DIM));
 }
 
